@@ -40,13 +40,13 @@ SESSION_TIMEOUT_MIN = "30"
 # Paste the "private_key" value from the service account JSON key.
 [observability.logs]
 enabled = true
-head_sampling_rate = 1
+head_sampling_rate = 0.05
 invocation_logs = true
 persist = true
 
 [observability.traces]
 enabled = false
-head_sampling_rate = 1
+head_sampling_rate = 0.05
 persist = true
 
 [observability]
