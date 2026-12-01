@@ -6,7 +6,8 @@
 //
 // Location comes from Cloudflare's own request.cf data (no ipapi.co call, no IP stored).
 // The Worker also creates the Wicked_ID and stores it in the WKID_COOKIE cookie, so every row
-// can be joined to the Salesforce Lead's WT ID. A visitor who already has WKID_COOKIE keeps
+// can be joined to the Salesforce Lead's WT ID. The Freshpaint device ID (fp_impression_device_id
+// cookie) is sent alongside it as fp_device_id. A visitor who already has WKID_COOKIE keeps
 // that value. A new Wicked_ID is one number built from the visitor IP + current date/time
 // (ms), keyed with the secret number WKID_SECRET (HMAC-SHA256, so the IP cannot be recovered
 // from the ID). The IP itself is never stored or sent.
@@ -22,7 +23,7 @@
 // Nothing here ever blocks or breaks the page: all BigQuery work runs in ctx.waitUntil,
 // and passThroughOnException serves the origin untouched if anything throws.
 
-const WORKER_VERSION = '2026-11-23.1';
+const WORKER_VERSION = '2026-12-01.2';
 
 // ---- Same rules as the patched cookie script --------------------------------------
 const ALLOWED_PARAMS = [
@@ -65,8 +66,17 @@ const WKID_HTTP_ONLY = false;
 //   new_session  - Wicked ID exists, but no page view for SESSION_TIMEOUT_MIN minutes
 //   new_campaign - mid-session arrival with DIFFERENT ad params (e.g. clicked a second ad)
 // Reloading the same ad URL does not count as a new campaign (fingerprint check).
-const SES_COOKIE = '__Host-pmq_ses';        // value: <session uuid>.<campaign fingerprint>
-const SES_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.([0-9a-z]{0,13})$/;
+// One extra row type, so the Freshpaint ID is not lost for new visitors:
+//   fp_id_update - the Freshpaint device ID appeared (or changed) mid-session. Freshpaint sets its
+//                  cookie from the browser AFTER the first page loads, so the visitor's first row
+//                  usually has no Freshpaint ID; this row carries it, same Wicked_ID and session_id.
+const SES_COOKIE = '__Host-pmq_ses';        // value: <session uuid>.<campaign fingerprint>.<freshpaint id hash>
+const SES_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.([0-9a-z]{0,13})(?:\.([0-9a-z]{0,13}))?$/;
+
+// ---- Freshpaint device ID ------------------------------------------------------------
+// Read on the server, so it works even if Freshpaint marks the cookie HttpOnly.
+const FP_COOKIE = 'fp_impression_device_id';
+const FP_MAX_LEN = 200;
 const DEFAULT_SESSION_TIMEOUT_MIN = 30;
 
 const BOT_UA =/bot|crawl|spider|slurp|facebookexternalhit|embedly|preview|lighthouse|pagespeed|headless|uptime|monitor|curl|wget|python-requests/i;
@@ -76,7 +86,15 @@ export default {
   async fetch(request, env, ctx) {
     ctx.passThroughOnException();
 
-    if (!isTrackablePageLoad(request)) return fetch(request);
+    const debug = env.DEBUG === '1';
+    // DEBUG only: https://<site>/__pmq-debug shows what the Worker sees for YOUR browser and writes
+    // one test row (entry_reason = 'debug_test') to BigQuery / FORWARD_URL, reporting the replies.
+    if (debug && new URL(request.url).pathname === '/__pmq-debug') return diagnostics(request, env);
+    const skip = isTrackablePageLoad(request);
+    if (skip) {
+      const res = await fetch(request);
+      return debug ? withDebug(res, `skipped: ${skip}`) : res;
+    }
 
     const url = new URL(request.url);
     const cookies = parseCookies(request.headers.get('Cookie'));
@@ -84,11 +102,24 @@ export default {
     // Same location policy as the cookie script: US only, California excluded. TBC with counsel.
     const geoAllowed = cf.country === 'US' && (cf.regionCode || '').toUpperCase() !== 'CA';
 
-    const res = await fetch(request);
-    if (!geoAllowed) return res;
+    // Chrome loads likely pages ahead of time (typing in the address bar, likely search results)
+    // with Sec-Purpose: prefetch / prefetch;prerender. It KEEPS cookies from that response and
+    // then shows the preloaded page WITHOUT another request, so these must be treated as visits.
+    const speculation = request.headers.get('Sec-Purpose') || request.headers.get('Purpose') || '';
+    const isSpeculative = /prefetch|prerender/i.test(speculation);
 
+    const res = await fetch(request);
+    if (!geoAllowed) {
+      return debug ? withDebug(res, `skipped: location ${cf.country || '?'}-${cf.regionCode || '?'}`) : res;
+    }
+
+    // Redirects (bare -> www, http -> https, trailing slash) are skipped, so the page the visitor
+    // lands on gets the cookie and the row. 304 = browser revalidating a page it has cached.
     const isHtml = (res.headers.get('Content-Type') || '').includes('text/html');
-    if (!isHtml || res.status >= 400) return res;
+    const isPage = (res.status >= 200 && res.status < 300 && isHtml) || res.status === 304;
+    if (!isPage) {
+      return debug ? withDebug(res, `skipped: status ${res.status}${isHtml ? '' : ' (not html)'}`) : res;
+    }
 
     // Reuse the Wicked_ID from WKID_COOKIE when present and valid; otherwise create one.
     const existingId = cookies[WKID_COOKIE];
@@ -109,11 +140,19 @@ export default {
     else if (fp && fp !== campaignFp) entryReason = 'new_campaign';
     if (entryReason) { sessionId = crypto.randomUUID(); campaignFp = fp; }
 
+    // Freshpaint ID: send it on the session's first row if present, otherwise in one
+    // fp_id_update row as soon as it appears (or if it changes) during the session.
+    const fpDeviceId = readFpDeviceId(cookies[FP_COOKIE]);
+    const fpHash = fpDeviceId ? fingerprint({ id: fpDeviceId }) : '';
+    const sentFpHash = !entryReason && ses ? (ses[3] || '') : '';
+    if (!entryReason && fpHash && fpHash !== sentFpHash) entryReason = 'fp_id_update';
+    const storedFpHash = entryReason ? fpHash : sentFpHash;
+
     if (entryReason) {
-      const row = buildRow({ request, url, cookies, cf, wickedId, isNewSession, status: res.status, sessionId, entryReason });
+      const row = buildRow({ request, url, cookies, cf, wickedId, isNewSession, status: res.status, sessionId, entryReason, isSpeculative, fpDeviceId });
       ctx.waitUntil(sendRow(env, row));
-      if (env.DEBUG === '1') console.log('[PMQ] row', JSON.stringify(row));
-    } else if (env.DEBUG === '1') {
+      if (debug) console.log('[PMQ] row', JSON.stringify(row));
+    } else if (debug) {
       console.log('[PMQ] mid-session page view, not sent', url.pathname);
     }
 
@@ -121,7 +160,7 @@ export default {
     const timeoutMin = Number(env.SESSION_TIMEOUT_MIN) > 0 ? Number(env.SESSION_TIMEOUT_MIN) : DEFAULT_SESSION_TIMEOUT_MIN;
     const out = new Response(res.body, res);
     out.headers.append('Set-Cookie',
-      `${SES_COOKIE}=${sessionId}.${campaignFp}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${timeoutMin * 60}`);
+      `${SES_COOKIE}=${sessionId}.${campaignFp}.${storedFpHash}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${timeoutMin * 60}`);
     if (isNewSession) {
       // Domain = registrable domain, so www. and the bare domain share one Wicked_ID.
       const domain = url.hostname.toLowerCase().split('.').slice(-2).join('.');
@@ -129,9 +168,20 @@ export default {
         `${WKID_COOKIE}=${wickedId}; Domain=.${domain}; Path=/; Secure;` +
         `${WKID_HTTP_ONLY ? ' HttpOnly;' : ''} SameSite=Lax; Max-Age=${WKID_MAX_AGE}`);
     }
+    if (debug) {
+      out.headers.set('X-PMQ-Debug', `tracked: ${entryReason || 'mid-session'}; wkid=${isNewSession ? 'new' : 'existing'}; fp=${fpDeviceId ? 'yes' : 'no'}` +
+        `${isSpeculative ? `; speculative=${speculation}` : ''}; v=${WORKER_VERSION}`);
+    }
     return out;
   }
 };
+
+// DEBUG only: says why a page did or did not get the cookie (DevTools > Network > the page > Headers).
+function withDebug(res, why) {
+  const out = new Response(res.body, res);
+  out.headers.set('X-PMQ-Debug', `${why}; v=${WORKER_VERSION}`);
+  return out;
+}
 
 // Wicked_ID = HMAC-SHA256(key = WKID_SECRET, message = "<visitor IP>|<epoch ms>"), first 63 bits,
 // written as one decimal number (up to 19 digits). Sent as a STRING of digits so no system
@@ -165,20 +215,19 @@ function fingerprint(params) {
 }
 
 // ---- Request filtering --------------------------------------------------------------
+// Returns why a request is skipped, or '' when it is a page load to track.
 function isTrackablePageLoad(request) {
-  if (request.method !== 'GET') return false;
+  if (request.method !== 'GET') return `method ${request.method}`;
   const h = request.headers;
   const dest = h.get('Sec-Fetch-Dest');
-  if (dest ? dest !== 'document' : !(h.get('Accept') || '').includes('text/html')) return false;
-  // Speculative prefetch/prerender is not a real page view.
-  if (/prefetch|prerender/i.test(h.get('Sec-Purpose') || h.get('Purpose') || '')) return false;
-  if (BOT_UA.test(h.get('User-Agent') || '')) return false;
-  if (SKIP_PATH.test(new URL(request.url).pathname)) return false;
-  return true;
+  if (dest ? dest !== 'document' : !(h.get('Accept') || '').includes('text/html')) return `not a page (${dest || 'no html accept'})`;
+  if (BOT_UA.test(h.get('User-Agent') || '')) return 'bot user agent';
+  if (SKIP_PATH.test(new URL(request.url).pathname)) return 'excluded path';
+  return '';
 }
 
 // ---- Row construction ---------------------------------------------------------------
-function buildRow({ request, url, cookies, cf, wickedId, isNewSession, status, sessionId = null, entryReason = null }) {
+function buildRow({ request, url, cookies, cf, wickedId, isNewSession, status, sessionId = null, entryReason = null, isSpeculative = false, fpDeviceId = null }) {
   const now = new Date().toISOString();
   const params = allowedParams(url.searchParams);
   const adSource = classifySource(params);
@@ -191,10 +240,13 @@ function buildRow({ request, url, cookies, cf, wickedId, isNewSession, status, s
   return {
     event_id: crypto.randomUUID(),
     event_ts: now,
+    created_date: localDate(now, cf.timezone),   // YYYY-MM-DD in the visitor's time zone (UTC if unknown)
     Wicked_ID: wickedId,
+    fp_device_id: fpDeviceId,             // Freshpaint fp_impression_device_id cookie
     is_new_session: isNewSession,         // kept for compatibility: true = Wicked_ID created (new visitor)
     session_id: sessionId,
-    entry_reason: entryReason,            // new_visitor | new_session | new_campaign
+    entry_reason: entryReason,            // new_visitor | new_session | new_campaign | fp_id_update
+    is_speculative: isSpeculative,        // Chrome preloaded the page (address bar / search results)
     has_tracking_cookie: !!tc,
 
     host,
@@ -247,6 +299,23 @@ function classifySource(p) {
     return SOURCE_ALIASES[s] || s;
   }
   return null;
+}
+
+// Calendar date of the row in the visitor's local time zone (Cloudflare's guess from the IP),
+// so a visit at 9 pm Eastern is dated that day, not the next UTC day. Falls back to UTC.
+function localDate(iso, tz) {
+  try {
+    if (tz) return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(iso));
+  } catch { /* unknown time zone */ }
+  return iso.slice(0, 10);
+}
+
+function readFpDeviceId(raw) {
+  if (!raw) return null;
+  let v = raw;
+  try { v = decodeURIComponent(raw); } catch { /* keep raw */ }
+  v = v.replace(/^"|"$/g, '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, FP_MAX_LEN);
+  return v || null;
 }
 
 function readTrackingCookie(raw) {
@@ -321,6 +390,43 @@ function parseCookies(header) {
 // stops the other.
 const BQ_KEYS = ['GCP_PROJECT_ID', 'BQ_DATASET', 'BQ_TABLE', 'GCP_SA_EMAIL', 'GCP_SA_PRIVATE_KEY'];
 const isSet = v => !!v && v !== 'REPLACE_ME' && !String(v).startsWith('REPLACE_ME');
+
+async function diagnostics(request, env) {
+  const url = new URL(request.url);
+  const cookies = parseCookies(request.headers.get('Cookie'));
+  const cf = request.cf || {};
+  const fpDeviceId = readFpDeviceId(cookies[FP_COOKIE]);
+  const wkid = cookies[WKID_COOKIE] || null;
+  const report = {
+    worker_version: WORKER_VERSION,
+    checked_at: new Date().toISOString(),
+    your_location: { country: cf.country || null, region_code: cf.regionCode || null, timezone: cf.timezone || null,
+      tracked: cf.country === 'US' && (cf.regionCode || '').toUpperCase() !== 'CA' },
+    cookies_your_browser_sent: Object.keys(cookies),
+    WKID_COOKIE: wkid, WKID_COOKIE_valid: !!(wkid && WKID_RE.test(wkid)),
+    fp_impression_device_id: fpDeviceId,
+    session_cookie: cookies[SES_COOKIE] || null,
+    config: {
+      bigquery: Object.fromEntries(BQ_KEYS.map(k => [k, isSet(env[k]) ? (k === 'GCP_SA_PRIVATE_KEY' ? 'set' : env[k]) : 'MISSING'])),
+      FORWARD_URL: isSet(env.FORWARD_URL) ? 'set' : 'off',
+      WKID_SECRET: env.WKID_SECRET ? 'set' : 'MISSING',
+      SESSION_TIMEOUT_MIN: env.SESSION_TIMEOUT_MIN || `${DEFAULT_SESSION_TIMEOUT_MIN} (default)`
+    }
+  };
+  const row = buildRow({ request, url, cookies, cf, wickedId: wkid && WKID_RE.test(wkid) ? wkid : '0',
+    isNewSession: false, status: 200, sessionId: null, entryReason: 'debug_test', fpDeviceId });
+  report.test_row_event_id = row.event_id;
+  const t0 = Date.now();
+  report.bigquery_test_insert = BQ_KEYS.every(k => isSet(env[k]))
+    ? await insertRow(env, row).then(() => `OK (${Date.now() - t0} ms)`, e => `FAILED: ${String(e)}`)
+    : 'skipped: BigQuery not fully configured';
+  report.forward_test = isSet(env.FORWARD_URL)
+    ? await forwardRow(env, row).then(() => 'OK', e => `FAILED: ${String(e)}`)
+    : 'skipped: FORWARD_URL off';
+  return new Response(JSON.stringify(report, null, 2), {
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' }
+  });
+}
 
 async function sendRow(env, row) {
   const jobs = [];
