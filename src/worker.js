@@ -8,9 +8,9 @@
 // The Worker also creates the Wicked_ID and stores it in the WKID_COOKIE cookie, so every row
 // can be joined to the Salesforce Lead's WT ID. The Freshpaint device ID (fp_impression_device_id
 // cookie) is sent alongside it as fp_device_id. A visitor who already has WKID_COOKIE keeps
-// that value. A new Wicked_ID is one number built from the visitor IP + current date/time
-// (ms), keyed with the secret number WKID_SECRET (HMAC-SHA256, so the IP cannot be recovered
-// from the ID). The IP itself is never stored or sent.
+// that value. A new Wicked_ID = (date/time digits + IP digits) x WKID_SECRET, written as a
+// lowercase hexadecimal string (see makeWickedId). The IP itself is never stored or sent as a
+// separate field, but it CAN be recovered from the ID by anyone who knows WKID_SECRET.
 //
 // Destinations (configure either or both; each runs independently):
 //   BigQuery:  GCP_PROJECT_ID, BQ_DATASET, BQ_TABLE, GCP_SA_EMAIL   (vars)
@@ -23,7 +23,7 @@
 // Nothing here ever blocks or breaks the page: all BigQuery work runs in ctx.waitUntil,
 // and passThroughOnException serves the origin untouched if anything throws.
 
-const WORKER_VERSION = '2026-12-01.2';
+const WORKER_VERSION = '2026-12-04.2';
 
 // ---- Same rules as the patched cookie script --------------------------------------
 const ALLOWED_PARAMS = [
@@ -55,7 +55,9 @@ const MARKETS = {
 // ---- Wicked_ID ---------------------------------------------------------------------
 const WKID_COOKIE = 'WKID_COOKIE';
 const WKID_MAX_AGE = 60 * 60 * 24 * 90;     // 90 days; align with the offline-conversion window
-const WKID_RE = /^[1-9][0-9]{0,18}$/;       // positive integer, up to 19 digits (fits BigQuery INT64)
+// Lowercase hex, up to 128 characters. Older all-digit IDs (from the previous formula) also match,
+// so returning visitors keep the Wicked_ID they already have.
+const WKID_RE = /^[0-9a-f]{1,128}$/;
 // Server-set, so Safari's 7-day cap on script-set cookies does not apply. Not HttpOnly, so
 // GTM / form scripts can read it into a hidden field. Set to true to hide it from page scripts.
 const WKID_HTTP_ONLY = false;
@@ -73,9 +75,16 @@ const WKID_HTTP_ONLY = false;
 const SES_COOKIE = '__Host-pmq_ses';        // value: <session uuid>.<campaign fingerprint>.<freshpaint id hash>
 const SES_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.([0-9a-z]{0,13})(?:\.([0-9a-z]{0,13}))?$/;
 
-// ---- Freshpaint device ID ------------------------------------------------------------
-// Read on the server, so it works even if Freshpaint marks the cookie HttpOnly.
+// ---- Freshpaint IDs ------------------------------------------------------------------
+// Two places Freshpaint keeps its IDs:
+//  1. fp_impression_device_id: set by Freshpaint's own subdomain (wickedfresh.<site>) as a
+//     HOST-ONLY, HttpOnly cookie, so browsers do NOT send it to the main site. Kept here in
+//     case Freshpaint ever scopes it to the whole domain.
+//  2. mp_<id>_perfalytics: Freshpaint's browser cookie (Freshpaint was "Perfalytics"; its JS
+//     SDK keeps a Mixpanel-style JSON cookie) on the MAIN site, so the Worker receives it.
+//     It holds distinct_id and $device_id. This is the source that actually reaches us.
 const FP_COOKIE = 'fp_impression_device_id';
+const FP_JS_COOKIE_RE = /^mp_.+_perfalytics$/;
 const FP_MAX_LEN = 200;
 const DEFAULT_SESSION_TIMEOUT_MIN = 30;
 
@@ -125,7 +134,7 @@ export default {
     const existingId = cookies[WKID_COOKIE];
     const isNewSession = !existingId || !WKID_RE.test(existingId);
     const wickedId = isNewSession
-      ? await makeWickedId(request.headers.get('CF-Connecting-IP') || '', env.WKID_SECRET)
+      ? makeWickedId(request.headers.get('CF-Connecting-IP') || '', env.WKID_SECRET)
       : existingId;
 
     // Is this page view the entrance of a session?
@@ -142,14 +151,17 @@ export default {
 
     // Freshpaint ID: send it on the session's first row if present, otherwise in one
     // fp_id_update row as soon as it appears (or if it changes) during the session.
-    const fpDeviceId = readFpDeviceId(cookies[FP_COOKIE]);
-    const fpHash = fpDeviceId ? fingerprint({ id: fpDeviceId }) : '';
+    const fpIds = readFreshpaintIds(cookies);
+    const fpDeviceId = fpIds.deviceId;
+    // Hash covers device AND distinct ID, so a Freshpaint identify() (distinct_id changes after
+    // a form fill, for example) also sends one fp_id_update row.
+    const fpHash = (fpIds.deviceId || fpIds.distinctId) ? fingerprint({ d: fpIds.deviceId || '', u: fpIds.distinctId || '' }) : '';
     const sentFpHash = !entryReason && ses ? (ses[3] || '') : '';
     if (!entryReason && fpHash && fpHash !== sentFpHash) entryReason = 'fp_id_update';
     const storedFpHash = entryReason ? fpHash : sentFpHash;
 
     if (entryReason) {
-      const row = buildRow({ request, url, cookies, cf, wickedId, isNewSession, status: res.status, sessionId, entryReason, isSpeculative, fpDeviceId });
+      const row = buildRow({ request, url, cookies, cf, wickedId, isNewSession, status: res.status, sessionId, entryReason, isSpeculative, fpIds });
       ctx.waitUntil(sendRow(env, row));
       if (debug) console.log('[PMQ] row', JSON.stringify(row));
     } else if (debug) {
@@ -183,27 +195,45 @@ function withDebug(res, why) {
   return out;
 }
 
-// Wicked_ID = HMAC-SHA256(key = WKID_SECRET, message = "<visitor IP>|<epoch ms>"), first 63 bits,
-// written as one decimal number (up to 19 digits). Sent as a STRING of digits so no system
-// (JavaScript, JSON parsers, Excel) rounds it; it still fits BigQuery INT64 if you CAST it.
+// Wicked_ID = BigInt( <date/time digits> + <IP digits> ) x BigInt( WKID_SECRET ), as lowercase hex.
+//   date/time : the current UTC time to the millisecond, non-digits removed,
+//               e.g. 2026-12-04T20:43:12.345Z -> 20261204204312345
+//   IP        : fixed width, leading zeros kept (see ipToDigits), e.g. 203.0.113.7 -> 203000113007.
+//   The two are joined into one number, multiplied by the secret key, and written in base 16.
+// Example: 20261204204312345 + 203000113007 -> 20261204204312345203000113007 x key -> hex string.
+// BigInt keeps every digit exactly (no rounding), however long the number gets.
 let warnedNoSecret = false;
-async function makeWickedId(ip, secret) {
-  const now = Date.now();
-  let bytes;
-  if (secret) {
-    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(String(secret)),
-      { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-    bytes = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${ip}|${now}`)));
-  } else {
-    // Never block tracking on a missing secret: fall back to random, and say so in the logs.
-    if (!warnedNoSecret) { console.error('[PMQ] WKID_SECRET not set: Wicked_ID falling back to random'); warnedNoSecret = true; }
-    bytes = crypto.getRandomValues(new Uint8Array(8));
+function makeWickedId(ip, secret, now = Date.now()) {
+  const dateDigits = new Date(now).toISOString().replace(/\D/g, '');
+  const keyDigits = String(secret || '').replace(/\D/g, '');
+  if (!keyDigits || BigInt(keyDigits) === 0n) {
+    // Never block tracking on a missing/invalid key: fall back to random, and say so in the logs.
+    if (!warnedNoSecret) { console.error('[PMQ] WKID_SECRET missing or not a number: Wicked_ID falling back to random'); warnedNoSecret = true; }
+    return [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('');
   }
-  let n = 0n;
-  for (let i = 0; i < 8; i++) n = (n << 8n) | BigInt(bytes[i]);
-  n &= 0x7fffffffffffffffn;                  // 63 bits: positive, fits signed INT64
-  if (n === 0n) n = 1n;
-  return n.toString();
+  return (BigInt(dateDigits + ipToDigits(ip)) * BigInt(keyDigits)).toString(16);
+}
+
+// Fixed-width IP digits, so leading zeros are never dropped and every IP has the same length:
+//   IPv4: each part padded to 3 digits      203.0.113.7  -> 203 000 113 007 -> 203000113007 (12 digits)
+//   IPv6: all 8 groups (:: expanded), each group converted from hex to decimal and padded to
+//         5 digits (max 65535)              2001:db8::7334 -> 08193 03512 00000 ... 29492 (40 digits)
+//   IPv4-mapped IPv6 (::ffff:1.2.3.4) is treated as the IPv4 address.
+// The date digits come first in the joined number, so these zeros survive the BigInt conversion.
+function ipToDigits(ip) {
+  const v = String(ip || '').trim().replace(/%.*$/, '');           // drop an IPv6 zone id (fe80::1%eth0)
+  const v4 = v.match(/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) return v4.slice(1).map(o => o.padStart(3, '0')).join('');
+  if (v.includes(':')) {
+    const [head, tail] = v.split('::');
+    const h = head ? head.split(':') : [];
+    const t = tail ? tail.split(':') : [];
+    const groups = v.includes('::') ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t] : h;
+    if (groups.length === 8 && groups.every(g => /^[0-9a-f]{1,4}$/i.test(g))) {
+      return groups.map(g => String(parseInt(g, 16)).padStart(5, '0')).join('');
+    }
+  }
+  return v.replace(/\D/g, '');                                    // unrecognised format: digits only
 }
 
 // Short, stable fingerprint of the ad params (FNV-1a, base36). Not security-sensitive.
@@ -227,7 +257,7 @@ function isTrackablePageLoad(request) {
 }
 
 // ---- Row construction ---------------------------------------------------------------
-function buildRow({ request, url, cookies, cf, wickedId, isNewSession, status, sessionId = null, entryReason = null, isSpeculative = false, fpDeviceId = null }) {
+function buildRow({ request, url, cookies, cf, wickedId, isNewSession, status, sessionId = null, entryReason = null, isSpeculative = false, fpIds = {} }) {
   const now = new Date().toISOString();
   const params = allowedParams(url.searchParams);
   const adSource = classifySource(params);
@@ -242,7 +272,9 @@ function buildRow({ request, url, cookies, cf, wickedId, isNewSession, status, s
     event_ts: now,
     created_date: localDate(now, cf.timezone),   // YYYY-MM-DD in the visitor's time zone (UTC if unknown)
     Wicked_ID: wickedId,
-    fp_device_id: fpDeviceId,             // Freshpaint fp_impression_device_id cookie
+    fp_device_id: fpIds.deviceId || null,     // Freshpaint device ID (see fp_id_source)
+    fp_distinct_id: fpIds.distinctId || null, // Freshpaint distinct_id from the perfalytics cookie
+    fp_id_source: fpIds.source || null,       // impression_cookie | perfalytics_cookie
     is_new_session: isNewSession,         // kept for compatibility: true = Wicked_ID created (new visitor)
     session_id: sessionId,
     entry_reason: entryReason,            // new_visitor | new_session | new_campaign | fp_id_update
@@ -308,6 +340,29 @@ function localDate(iso, tz) {
     if (tz) return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(iso));
   } catch { /* unknown time zone */ }
   return iso.slice(0, 10);
+}
+
+// Returns { deviceId, distinctId, source, cookieName, keys } from whichever Freshpaint cookie exists.
+function readFreshpaintIds(cookies) {
+  const impression = readFpDeviceId(cookies[FP_COOKIE]);
+  const out = { deviceId: impression, distinctId: null, source: impression ? 'impression_cookie' : null, cookieName: null, keys: [] };
+  const name = Object.keys(cookies).find(k => FP_JS_COOKIE_RE.test(k));
+  if (!name) return out;
+  out.cookieName = name;
+  let j = null;
+  try { j = JSON.parse(decodeURIComponent(cookies[name])); } catch { /* not JSON */ }
+  if (!j || typeof j !== 'object') return out;
+  out.keys = Object.keys(j).slice(0, 30);
+  const clean = v => (v === undefined || v === null || v === '') ? null : String(v).slice(0, FP_MAX_LEN);
+  out.distinctId = clean(j.distinct_id);
+  if (!out.deviceId) {
+    // Mixpanel-style SDKs store the device ID as $device_id; anonymous distinct_ids look like "$device:<id>".
+    const dev = clean(j.$device_id) || clean(j.device_id) ||
+      (out.distinctId && out.distinctId.startsWith('$device:') ? out.distinctId.slice(8) : null);
+    if (dev) { out.deviceId = dev; out.source = 'perfalytics_cookie'; }
+  }
+  if (!out.source && out.distinctId) out.source = 'perfalytics_cookie';
+  return out;
 }
 
 function readFpDeviceId(raw) {
@@ -395,7 +450,7 @@ async function diagnostics(request, env) {
   const url = new URL(request.url);
   const cookies = parseCookies(request.headers.get('Cookie'));
   const cf = request.cf || {};
-  const fpDeviceId = readFpDeviceId(cookies[FP_COOKIE]);
+  const fpIds = readFreshpaintIds(cookies);
   const wkid = cookies[WKID_COOKIE] || null;
   const report = {
     worker_version: WORKER_VERSION,
@@ -404,7 +459,9 @@ async function diagnostics(request, env) {
       tracked: cf.country === 'US' && (cf.regionCode || '').toUpperCase() !== 'CA' },
     cookies_your_browser_sent: Object.keys(cookies),
     WKID_COOKIE: wkid, WKID_COOKIE_valid: !!(wkid && WKID_RE.test(wkid)),
-    fp_impression_device_id: fpDeviceId,
+    fp_impression_device_id: readFpDeviceId(cookies[FP_COOKIE]),
+    freshpaint: { perfalytics_cookie: fpIds.cookieName, keys_in_it: fpIds.keys,
+      fp_device_id: fpIds.deviceId, fp_distinct_id: fpIds.distinctId, fp_id_source: fpIds.source },
     session_cookie: cookies[SES_COOKIE] || null,
     config: {
       bigquery: Object.fromEntries(BQ_KEYS.map(k => [k, isSet(env[k]) ? (k === 'GCP_SA_PRIVATE_KEY' ? 'set' : env[k]) : 'MISSING'])),
@@ -414,7 +471,7 @@ async function diagnostics(request, env) {
     }
   };
   const row = buildRow({ request, url, cookies, cf, wickedId: wkid && WKID_RE.test(wkid) ? wkid : '0',
-    isNewSession: false, status: 200, sessionId: null, entryReason: 'debug_test', fpDeviceId });
+    isNewSession: false, status: 200, sessionId: null, entryReason: 'debug_test', fpIds });
   report.test_row_event_id = row.event_id;
   const t0 = Date.now();
   report.bigquery_test_insert = BQ_KEYS.every(k => isSet(env[k]))
@@ -521,4 +578,4 @@ function b64url(bytes) {
 }
 
 // Exported for tests only.
-export const _test = { buildRow, isTrackablePageLoad, parseDevice, classifySource, importKey, getAccessToken, insertRow, sendRow, forwardRow };
+export const _test = { makeWickedId, ipToDigits, buildRow, isTrackablePageLoad, parseDevice, classifySource, importKey, getAccessToken, insertRow, sendRow, forwardRow };
